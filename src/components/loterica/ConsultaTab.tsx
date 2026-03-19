@@ -1,12 +1,16 @@
+import { useId } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 
 type MainField = {
   label: string;
   mono?: boolean;
   key?: string;
   rawKeys?: string[];
+  multiline?: boolean;
+  fullWidth?: boolean;
 };
 
 const FIELDS: MainField[] = [
@@ -20,8 +24,8 @@ const FIELDS: MainField[] = [
   { key: "ip_wan", label: "IP WAN", mono: true },
   { key: "loopback_wan", label: "Loopback Principal", mono: true },
   { key: "loopback_lan", label: "Loopback Secund\u00E1rio", mono: true },
-  { key: "endereco", label: "Endere\u00E7o" },
-  { key: "contato", label: "Contato" },
+  { key: "endereco", label: "Endere\u00E7o", multiline: true, fullWidth: true },
+  { key: "contato", label: "Contato", multiline: true, fullWidth: true },
   { key: "status", label: "Status" },
   { key: "cidade", label: "Cidade" },
   { key: "uf", label: "UF" },
@@ -45,12 +49,32 @@ const EXTRA_FIELDS: Array<{ label: string; keys: string[]; mono?: boolean }> = [
   { label: "Homologado", keys: ["HOMOLOGADO"] },
 ];
 
+type ConsultaForm = {
+  nome_loterica?: string | null;
+  ccto_oi?: string | null;
+  designacao_nova?: string | null;
+  ccto_oemp?: string | null;
+  operadora?: string | null;
+  ip_nat?: string | null;
+  ip_wan?: string | null;
+  loopback_wan?: string | null;
+  loopback_lan?: string | null;
+  endereco?: string | null;
+  contato?: string | null;
+  status?: string | null;
+  cidade?: string | null;
+  uf?: string | null;
+  raw_data?: Record<string, unknown> | null;
+  [key: string]: unknown;
+};
+
 interface ConsultaTabProps {
-  form: any;
-  setForm: (form: any) => void;
+  form: ConsultaForm;
+  setForm: (form: ConsultaForm) => void;
 }
 
 const ConsultaTab = ({ form, setForm }: ConsultaTabProps) => {
+  const fieldPrefix = useId();
   const raw = form?.raw_data && typeof form.raw_data === "object" ? form.raw_data : {};
 
   const getRawValue = (keys: string[]) => {
@@ -68,6 +92,19 @@ const ConsultaTab = ({ form, setForm }: ConsultaTabProps) => {
     setForm({ ...form, raw_data: next });
   };
 
+  const getFieldValue = (field: MainField) => {
+    if (field.key) return form?.[field.key] || "";
+    return String(getRawValue(field.rawKeys || []) ?? "");
+  };
+
+  const setFieldValue = (field: MainField, value: string) => {
+    if (field.key) {
+      setForm({ ...form, [field.key]: value });
+      return;
+    }
+    setRawValue(field.rawKeys || [], value);
+  };
+
   return (
     <div className="space-y-6">
       <Card>
@@ -76,22 +113,29 @@ const ConsultaTab = ({ form, setForm }: ConsultaTabProps) => {
         </CardHeader>
         <CardContent>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {FIELDS.map((f) => (
-              <div key={f.key || f.label} className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">{f.label}</Label>
-                <Input
-                  className={f.mono ? "font-mono text-xs" : ""}
-                  value={f.key ? form?.[f.key] || "" : String(getRawValue(f.rawKeys || []) ?? "")}
-                  onChange={(e) => {
-                    if (f.key) {
-                      setForm({ ...form, [f.key]: e.target.value });
-                      return;
-                    }
-                    setRawValue(f.rawKeys || [], e.target.value);
-                  }}
-                />
-              </div>
-            ))}
+            {FIELDS.map((f) => {
+              const fieldId = `${fieldPrefix}-${f.key || f.label}`;
+              return (
+                <div key={f.key || f.label} className={`space-y-1.5 ${f.fullWidth ? "md:col-span-2" : ""}`}>
+                  <Label htmlFor={fieldId} className="text-xs text-muted-foreground">{f.label}</Label>
+                  {f.multiline ? (
+                    <Textarea
+                      id={fieldId}
+                      className={`${f.mono ? "font-mono text-xs " : ""}min-h-[96px] resize-y`}
+                      value={getFieldValue(f)}
+                      onChange={(e) => setFieldValue(f, e.target.value)}
+                    />
+                  ) : (
+                    <Input
+                      id={fieldId}
+                      className={f.mono ? "font-mono text-xs" : ""}
+                      value={getFieldValue(f)}
+                      onChange={(e) => setFieldValue(f, e.target.value)}
+                    />
+                  )}
+                </div>
+              );
+            })}
           </div>
         </CardContent>
       </Card>
@@ -102,17 +146,21 @@ const ConsultaTab = ({ form, setForm }: ConsultaTabProps) => {
         </CardHeader>
         <CardContent>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {EXTRA_FIELDS.map((f) => (
-              <div key={f.label} className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">{f.label}</Label>
-                <Input
-                  className={f.mono ? "font-mono text-xs" : ""}
-                  value={String(getRawValue(f.keys) ?? "")}
-                  placeholder="-"
-                  onChange={(e) => setRawValue(f.keys, e.target.value)}
-                />
-              </div>
-            ))}
+            {EXTRA_FIELDS.map((f) => {
+              const fieldId = `${fieldPrefix}-${f.label}`;
+              return (
+                <div key={f.label} className="space-y-1.5">
+                  <Label htmlFor={fieldId} className="text-xs text-muted-foreground">{f.label}</Label>
+                  <Input
+                    id={fieldId}
+                    className={f.mono ? "font-mono text-xs" : ""}
+                    value={String(getRawValue(f.keys) ?? "")}
+                    placeholder="-"
+                    onChange={(e) => setRawValue(f.keys, e.target.value)}
+                  />
+                </div>
+              );
+            })}
           </div>
         </CardContent>
       </Card>
