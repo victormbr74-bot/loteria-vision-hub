@@ -2,20 +2,33 @@ import { useState, useEffect, useCallback, useRef, useLayoutEffect } from "react
 import { useNavigate } from "react-router-dom";
 import { jsonToWorkbook, writeFile } from "@/lib/excelCompat";
 import { supabase } from "@/integrations/supabase/client";
+import type { Database } from "@/integrations/supabase/types";
 import { buildCodUlExactCandidates, buildCodUlSearchVariants, normalizeCodUlTerm } from "@/lib/lotericaCodUl";
+import { useAuth } from "@/contexts/AuthContext";
 import { useSidebarActions } from "@/contexts/SidebarActionsContext";
 import { formatImportBasePlanilhaSummary, importBasePlanilhaFile, type ImportBasePlanilhaProgress } from "@/lib/importBasePlanilha";
+import {
+  buildLotericaBulkUpdatePlan,
+  downloadLotericaBulkUpdateTemplate,
+  extractLotericaBulkUpdateCodes,
+  formatLotericaBulkUpdateSummary,
+  readLotericaBulkUpdateFile,
+  type LotericaBulkUpdateApplySummary,
+} from "@/lib/lotericaBulkUpdate";
 import PingaoTab from "@/components/loterica/PingaoTab";
 import ScriptRouterSctTab from "@/components/loterica/ScriptRouterSctTab";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
-import { Search, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { Search, ChevronLeft, ChevronRight, RefreshCw, FileSpreadsheet, Upload } from "lucide-react";
 
 const PAGE_SIZE = 20;
 const EXPORT_BATCH_SIZE = 1000;
 const PROFILE_EXPORT_BATCH_SIZE = 200;
+const MASS_UPDATE_BATCH_SIZE = 20;
 
 const isFilled = (value: unknown) => {
   if (value === null || value === undefined) return false;
@@ -28,6 +41,14 @@ const firstFilled = (...values: unknown[]) => {
     if (isFilled(value)) return value;
   }
   return "";
+};
+
+const chunkArray = <T,>(items: T[], size: number) => {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
 };
 
 const asRecord = (value: unknown): Record<string, unknown> => {
@@ -182,6 +203,7 @@ const BASE_NORMALIZED_HEADER_KEYS = new Set<string>([
 
 const Dashboard = () => {
   const navigate = useNavigate();
+  const { user, isAdmin } = useAuth();
   const {
     setOnExport,
     setOnImportClick,
@@ -192,7 +214,7 @@ const Dashboard = () => {
     consultaSearch: sidebarSearch,
     setConsultaSearch: setSidebarSearch,
   } = useSidebarActions();
-  const [lotericas, setLotericas] = useState<any[]>([]);
+  const [lotericas, setLotericas] = useState<Database["public"]["Tables"]["lotericas"]["Row"][]>([]);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
@@ -200,7 +222,16 @@ const Dashboard = () => {
   const [importProgress, setImportProgress] = useState<ImportBasePlanilhaProgress | null>(null);
   const [importSummary, setImportSummary] = useState<string | null>(null);
   const [importErrorMessage, setImportErrorMessage] = useState<string | null>(null);
-  const importRef = useRef<HTMLInputElement>(null);
+  const [massUpdating, setMassUpdating] = useState(false);
+  const [massUpdateProgress, setMassUpdateProgress] = useState<{ percent: number; message: string } | null>(null);
+  const [massUpdateSummary, setMassUpdateSummary] = useState<string | null>(null);
+  const [massUpdateErrorMessage, setMassUpdateErrorMessage] = useState<string | null>(null);
+  const [lotericaUpdatesEnabled, setLotericaUpdatesEnabled] = useState(true);
+  const [lotericaUpdatesLoading, setLotericaUpdatesLoading] = useState(true);
+  const [lotericaUpdatesError, setLotericaUpdatesError] = useState<string | null>(null);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const baseImportRef = useRef<HTMLInputElement>(null);
+  const massUpdateImportRef = useRef<HTMLInputElement>(null);
   const [localSearch, setLocalSearch] = useState("");
   const search = localSearch;
 
@@ -265,6 +296,45 @@ const Dashboard = () => {
   useEffect(() => {
     setPage(0);
   }, [search]);
+
+  useEffect(() => {
+    const fetchLotericaUpdatesSetting = async () => {
+      setLotericaUpdatesLoading(true);
+      setLotericaUpdatesError(null);
+
+      try {
+        const { data, error } = await supabase
+          .from("app_settings")
+          .select("value_boolean")
+          .eq("key", "loterica_updates_enabled")
+          .maybeSingle();
+
+        if (error) {
+          const message = String((error as { message?: string })?.message || "");
+          if (message.includes("app_settings") && message.includes("Could not find the table")) {
+            setLotericaUpdatesEnabled(true);
+            setLotericaUpdatesError(
+              "Banco desatualizado: falta a tabela app_settings.\n" +
+                "Aplique a migracao Supabase '20260306103000_loterica_updates_global_toggle.sql'.",
+            );
+            return;
+          }
+
+          throw new Error(message || "Erro ao carregar configuracao de atualizacao.");
+        }
+
+        setLotericaUpdatesEnabled(Boolean((data as { value_boolean?: boolean } | null)?.value_boolean ?? true));
+      } catch (error) {
+        console.error("Falha inesperada ao carregar configuracao de atualizacao", error);
+        setLotericaUpdatesEnabled(true);
+        setLotericaUpdatesError(error instanceof Error ? error.message : "Erro ao carregar configuracao de atualizacao.");
+      } finally {
+        setLotericaUpdatesLoading(false);
+      }
+    };
+
+    void fetchLotericaUpdatesSetting();
+  }, []);
 
   const goToFirstResult = useCallback(async () => {
     const term = search.trim();
@@ -535,7 +605,7 @@ const Dashboard = () => {
       void fetchLotericas();
     } catch (error) {
       console.error("Falha inesperada na importacao", error);
-      const message = "Falha inesperada na importacao: " + String((error as any)?.message || error);
+      const message = "Falha inesperada na importacao: " + String((error as { message?: string })?.message || error);
       setImportErrorMessage(message);
       alert(message);
     } finally {
@@ -544,10 +614,179 @@ const Dashboard = () => {
     }
   };
 
+  const fetchLotericasByCodes = useCallback(async (codes: string[]) => {
+    const rows: Database["public"]["Tables"]["lotericas"]["Row"][] = [];
+
+    for (const chunk of chunkArray(codes, 200)) {
+      const { data, error } = await supabase.from("lotericas").select("*").in("cod_ul", chunk);
+      if (error) {
+        throw new Error(error.message || "Erro ao carregar lotericas para atualizacao em massa.");
+      }
+      rows.push(...(data || []));
+    }
+
+    return rows;
+  }, []);
+
+  const handleMassUpdateTemplateDownload = useCallback(async () => {
+    try {
+      await downloadLotericaBulkUpdateTemplate();
+    } catch (error) {
+      console.error("Falha ao gerar modelo de atualizacao em massa", error);
+      alert("Falha ao gerar o modelo de atualizacao em massa.");
+    }
+  }, []);
+
+  const handleMassUpdateImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!user?.id) {
+      alert("Sessao invalida. Faca login novamente.");
+      e.target.value = "";
+      return;
+    }
+
+    if (!isAdmin && (lotericaUpdatesLoading || !lotericaUpdatesEnabled)) {
+      alert("Atualizacao de dados bloqueada pelo ADM para usuarios.");
+      e.target.value = "";
+      return;
+    }
+
+    setMassUpdating(true);
+    setMassUpdateSummary(null);
+    setMassUpdateErrorMessage(null);
+    setMassUpdateProgress({ percent: 5, message: "Lendo arquivo de atualizacao em massa..." });
+
+    try {
+      const parsed = await readLotericaBulkUpdateFile(file);
+      const codes = extractLotericaBulkUpdateCodes(parsed.rows);
+
+      if (!codes.length) {
+        throw new Error("Nenhum COD_UL valido foi encontrado no arquivo informado.");
+      }
+
+      setMassUpdateProgress({
+        percent: 18,
+        message: `Validando ${codes.length} ULs da aba "${parsed.sheetName}"...`,
+      });
+
+      const existingRows = await fetchLotericasByCodes(codes);
+      const plan = buildLotericaBulkUpdatePlan(parsed.rows, existingRows);
+      const mode: LotericaBulkUpdateApplySummary["mode"] = isAdmin ? "direct" : "approval";
+      const errors: string[] = [];
+      let applied = 0;
+
+      if (plan.items.length > 0) {
+        const batches = chunkArray(plan.items, MASS_UPDATE_BATCH_SIZE);
+
+        for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+          const batch = batches[batchIndex];
+          const basePercent = 20 + Math.round(((batchIndex + 1) / batches.length) * 70);
+
+          setMassUpdateProgress({
+            percent: Math.min(95, basePercent),
+            message: isAdmin
+              ? `Atualizando ${Math.min((batchIndex + 1) * MASS_UPDATE_BATCH_SIZE, plan.items.length)}/${plan.items.length} ULs...`
+              : `Enviando ${Math.min((batchIndex + 1) * MASS_UPDATE_BATCH_SIZE, plan.items.length)}/${plan.items.length} solicitacoes...`,
+          });
+
+          const results = await Promise.all(
+            batch.map(async (item) => {
+              if (isAdmin) {
+                const updatedAt = new Date().toISOString();
+                const { error } = await supabase
+                  .from("lotericas")
+                  .update({ ...item.changes, updated_by: user.id, updated_at: updatedAt })
+                  .eq("cod_ul", item.codUl);
+
+                return {
+                  codUl: item.codUl,
+                  error: error ? String(error.message || "Erro ao atualizar loterica.") : null,
+                };
+              }
+
+              const { error } = await supabase.from("loterica_change_requests").insert({
+                cod_ul: item.codUl,
+                proposed_by: user.id,
+                before_data: item.beforeChanges,
+                after_data: item.changes,
+                status: "pending",
+              });
+
+              if (!error) {
+                return { codUl: item.codUl, error: null };
+              }
+
+              const message = String((error as { message?: string })?.message || "Erro ao enviar solicitacao.");
+              if (message.includes("loterica_change_requests") && message.includes("Could not find the table")) {
+                throw new Error(
+                  "Banco desatualizado: falta a tabela loterica_change_requests.\n" +
+                    "Aplique a migracao Supabase '20260213173000_approval_workflow_and_loopback_fix.sql' e tente novamente.",
+                );
+              }
+              if (message.toLowerCase().includes("row-level security")) {
+                throw new Error("Atualizacao de dados bloqueada pelo ADM para usuarios.");
+              }
+
+              return { codUl: item.codUl, error: message };
+            }),
+          );
+
+          results.forEach((result) => {
+            if (result.error) {
+              errors.push(`${result.codUl}: ${result.error}`);
+            } else {
+              applied += 1;
+            }
+          });
+        }
+      }
+
+      const summary: LotericaBulkUpdateApplySummary = {
+        mode,
+        totalRows: plan.totalRows,
+        rowsWithCodUl: plan.rowsWithCodUl,
+        rowsWithoutActionableData: plan.rowsWithoutActionableData,
+        prepared: plan.items.length,
+        applied,
+        notFound: plan.notFoundCodes.length,
+        unchanged: plan.unchangedCodes.length,
+        invalidRows: plan.invalidRows.length,
+        errors,
+      };
+
+      setMassUpdateSummary(formatLotericaBulkUpdateSummary(summary));
+      setMassUpdateProgress({
+        percent: 100,
+        message:
+          mode === "direct"
+            ? "Atualizacao em massa concluida."
+            : "Atualizacao em massa enviada para aprovacao.",
+      });
+
+      if (errors.length > 0) {
+        setMassUpdateErrorMessage(errors.slice(0, 10).join("\n"));
+      }
+
+      if (applied > 0) {
+        void fetchLotericas();
+      }
+    } catch (error) {
+      console.error("Falha inesperada na atualizacao em massa", error);
+      const message = "Falha na atualizacao em massa: " + String((error as { message?: string })?.message || error);
+      setMassUpdateErrorMessage(message);
+      alert(message);
+    } finally {
+      setMassUpdating(false);
+      e.target.value = "";
+    }
+  };
+
   useLayoutEffect(() => {
     setShowLotericaTabs(false);
     setOnExport(() => handleExport);
-    setOnImportClick(() => () => importRef.current?.click());
+    setOnImportClick(() => () => setImportDialogOpen(true));
     setOnSearchSubmit(() => () => {
       setLocalSearch(sidebarSearch);
     });
@@ -560,6 +799,8 @@ const Dashboard = () => {
   }, [sidebarSearch, goToFirstResult, handleExport, setOnExport, setOnImportClick, setOnSearchSubmit, setShowLotericaTabs]);
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
+  const nonAdminUpdatesBlocked = !isAdmin && !lotericaUpdatesEnabled;
+  const massUpdateActionDisabled = massUpdating || importing || !user?.id || (!isAdmin && (lotericaUpdatesLoading || nonAdminUpdatesBlocked));
 
   const statusColor = (status: string) => {
     const s = status?.toUpperCase() || "";
@@ -570,13 +811,118 @@ const Dashboard = () => {
 
   return (
     <div className="bg-background">
+      <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Importar Dados</DialogTitle>
+            <DialogDescription>
+              Escolha entre importar a base completa ou subir uma planilha de atualizacao em massa por COD_UL.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <Card className="border-border">
+              <CardContent className="pt-6 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">Importacao da base</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Atualiza a base geral usada na consulta/exportacao, preservando as lotericas atuais.
+                    </p>
+                  </div>
+                  <Badge variant="secondary">Base</Badge>
+                </div>
+
+                <Button
+                  className="w-full"
+                  disabled={importing || massUpdating}
+                  onClick={() => {
+                    setImportDialogOpen(false);
+                    baseImportRef.current?.click();
+                  }}
+                >
+                  <Upload className="w-4 h-4 mr-2" />
+                  Subir base
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card className="border-border">
+              <CardContent className="pt-6 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">Atualizacao em massa</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Localiza pela UL e atualiza apenas os campos preenchidos, como CCTO, loopbacks ou CCTO OEMP.
+                    </p>
+                  </div>
+                  <Badge variant={isAdmin ? "default" : "outline"}>
+                    {isAdmin ? "Direto" : "Aprovacao"}
+                  </Badge>
+                </div>
+
+                <div className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground space-y-1">
+                  <p>COD_UL e o unico campo obrigatorio.</p>
+                  <p>Celulas em branco sao ignoradas e nao limpam o valor atual.</p>
+                  <p>Use o modelo `.xlsx` para garantir os cabecalhos corretos.</p>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <Button
+                    className="w-full"
+                    disabled={massUpdateActionDisabled}
+                    onClick={() => {
+                      setImportDialogOpen(false);
+                      massUpdateImportRef.current?.click();
+                    }}
+                  >
+                    <FileSpreadsheet className="w-4 h-4 mr-2" />
+                    {isAdmin ? "Subir atualizacao em massa" : "Enviar atualizacao em massa"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="w-full"
+                    disabled={massUpdating}
+                    onClick={() => void handleMassUpdateTemplateDownload()}
+                  >
+                    Baixar modelo XLSX
+                  </Button>
+                </div>
+
+                {!isAdmin && (
+                  <p className={`text-xs ${nonAdminUpdatesBlocked ? "text-destructive" : "text-muted-foreground"}`}>
+                    {lotericaUpdatesLoading
+                      ? "Verificando permissao de atualizacao..."
+                      : nonAdminUpdatesBlocked
+                        ? "Atualizacao de dados bloqueada pelo ADM para usuarios."
+                        : "As alteracoes serao enviadas para aprovacao do ADM."}
+                  </p>
+                )}
+
+                {!!lotericaUpdatesError && (
+                  <p className="text-xs text-destructive whitespace-pre-line">{lotericaUpdatesError}</p>
+                )}
+              </CardContent>
+            </Card>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       <input
-        ref={importRef}
+        ref={baseImportRef}
         type="file"
         accept=".xlsx,.xls,.xlsm,.csv"
         className="hidden"
         onChange={handleImport}
-        disabled={importing}
+        disabled={importing || massUpdating}
+      />
+      <input
+        ref={massUpdateImportRef}
+        type="file"
+        accept=".xlsx,.xlsm"
+        className="hidden"
+        onChange={handleMassUpdateImport}
+        disabled={importing || massUpdating}
       />
       <main className="container px-4 py-6 max-w-6xl">
         {lotericaTab === "pingao" ? (
@@ -627,6 +973,32 @@ const Dashboard = () => {
               {!!importErrorMessage && <p className="text-xs text-destructive whitespace-pre-line">{importErrorMessage}</p>}
               {!!importSummary && !importing && !importErrorMessage && (
                 <p className="text-xs text-green-700 whitespace-pre-line">{importSummary}</p>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {(massUpdating || massUpdateProgress || massUpdateSummary || massUpdateErrorMessage) && (
+          <Card className="mb-4">
+            <CardContent className="pt-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-medium">Status da atualizacao em massa</p>
+                <span className="text-xs text-muted-foreground">
+                  {massUpdating ? "Processando..." : massUpdateErrorMessage ? "Falha" : massUpdateSummary ? "Concluida" : "Aguardando"}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                  <span>{massUpdateProgress?.message || "Aguardando atualizacao em massa..."}</span>
+                  <span>{Math.round(massUpdateProgress?.percent || 0)}%</span>
+                </div>
+                <Progress value={massUpdateProgress?.percent || 0} />
+              </div>
+
+              {!!massUpdateErrorMessage && <p className="text-xs text-destructive whitespace-pre-line">{massUpdateErrorMessage}</p>}
+              {!!massUpdateSummary && !massUpdating && (
+                <p className="text-xs text-green-700 whitespace-pre-line">{massUpdateSummary}</p>
               )}
             </CardContent>
           </Card>
